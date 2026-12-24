@@ -121,7 +121,7 @@ class LatticePitchCorrector extends AudioWorkletProcessor {
     this.cmnd.fill(1);
     for (let tau = 1; tau <= maxLag; tau += 1) {
       let difference = 0;
-      for (let i = 0; i < frameLength; i += 2) {
+      for (let i = 0; i < frameLength; i += 4) {
         const delta = this.frame[i] - this.frame[i + tau];
         difference += delta * delta;
       }
@@ -240,7 +240,7 @@ class LatticePitchCorrector extends AudioWorkletProcessor {
       : 20 + (speed / 100) * 130;
     const smoothing = 1 - Math.exp(-1 / (sampleRate * (tauMs / 1000)));
     const width = Math.max(0, Math.min(100, Number(this.settings.doublerWidth) || 0)) / 100;
-    const hop = 512;
+    const hop = 2048;
     for (let i = 0; i < source.length; i += 1) {
       const x = source[i] || 0;
       const absolute = this.absoluteSample;
