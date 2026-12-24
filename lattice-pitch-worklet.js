@@ -1,56 +1,63 @@
+/* Lattice Tune pitch processor
+ * YIN pitch detection + pitch-synchronous overlap/add (PSOLA-style) resynthesis.
+ * This keeps the short waveform/formant shape much better than a modulated delay line.
+ */
 class LatticePitchCorrector extends AudioWorkletProcessor {
   constructor() {
     super();
-    this.settings = { root: 0, mode: 'Chromatic', holdMajor: false, holdMinor: false, customNotes: Array(12).fill(true), speed: -35, sustain: 35, amount: 100, stabilizer: true, lowLatency: false, bypass: false, referenceHz: 440, toneVolume: 1, doublerWidth: 0 };
-    this.buffer = new Float32Array(32768);
-    this.outputBuffer = new Float32Array(32768);
-    this.writeIndex = 0;
-    this.outputIndex = 0;
-    this.detectCounter = 0;
-    this.messageCounter = 0;
-    this.phase = 0;
-    this.ratio = 1;
-    this.targetRatio = 1;
+    this.settings = {
+      root: 0, mode: 'Chromatic', holdMajor: false, holdMinor: false,
+      customNotes: Array(12).fill(true), speed: -35, sustain: 35,
+      amount: 100, stabilizer: true, lowLatency: false, bypass: false,
+      referenceHz: 440, toneVolume: 1, doublerWidth: 0
+    };
+    this.size = 32768;
+    this.inputBuffer = new Float32Array(this.size);
+    this.olaBuffer = new Float32Array(this.size);
+    this.weightBuffer = new Float32Array(this.size);
+    this.outputBuffer = new Float32Array(this.size);
+    this.frame = new Float32Array(2048);
+    this.diff = new Float32Array(1024);
+    this.cmnd = new Float32Array(1024);
+    this.absoluteSample = 0;
+    this.previousSample = 0;
+    this.lastPitchMark = -1;
+    this.outputPhase = 0;
+    this.inputHz = 0;
+    this.inputPeriod = 0;
     this.detectedMidi = null;
+    this.filteredMidi = null;
     this.targetMidi = null;
     this.candidateMidi = null;
     this.candidateCount = 0;
     this.confidence = 0;
-    this.inputHz = 0;
-    this.correlations = new Float32Array(1024);
+    this.ratio = 1;
+    this.targetRatio = 1;
+    this.messageCounter = 0;
     this.port.onmessage = (event) => {
-      if (event.data && event.data.type === 'settings') this.settings = { ...this.settings, ...event.data.settings };
+      if (event.data && event.data.type === 'settings') {
+        this.settings = { ...this.settings, ...event.data.settings };
+        this.targetRatio = this.computeTargetRatio();
+      }
     };
   }
-  wrap(value) { return ((value % 1) + 1) % 1; }
-  readDelay(delaySamples) {
-    const size = this.buffer.length;
-    let position = this.writeIndex - delaySamples;
-    while (position < 0) position += size;
-    position %= size;
-    const i0 = Math.floor(position);
-    const i1 = (i0 + 1) % size;
-    const frac = position - i0;
-    return this.buffer[i0] * (1 - frac) + this.buffer[i1] * frac;
+  mod(value, length = this.size) {
+    return ((value % length) + length) % length;
   }
-  readOutputDelay(delaySamples) {
-    const size = this.outputBuffer.length;
-    let position = this.outputIndex - delaySamples;
-    while (position < 0) position += size;
-    position %= size;
-    const i0 = Math.floor(position);
-    const i1 = (i0 + 1) % size;
-    const frac = position - i0;
-    return this.outputBuffer[i0] * (1 - frac) + this.outputBuffer[i1] * frac;
+  readInput(absIndex) {
+    return this.inputBuffer[this.mod(absIndex)];
   }
   allowedIntervals() {
-    const mode = this.settings.holdMajor ? 'Major' : this.settings.holdMinor ? 'Minor' : this.settings.mode;
+    const mode = this.settings.holdMajor ? 'Major'
+      : this.settings.holdMinor ? 'Minor' : this.settings.mode;
     if (mode === 'Note') return [0];
     if (mode === 'Major') return [0, 2, 4, 5, 7, 9, 11];
     if (mode === 'Minor') return [0, 2, 3, 5, 7, 8, 10];
     if (mode === 'Custom') {
       const root = Math.max(0, Math.min(11, Number(this.settings.root) || 0));
-      return (this.settings.customNotes || []).map((enabled, index) => enabled ? ((index - root + 12) % 12) : -1).filter(index => index >= 0);
+      return (this.settings.customNotes || []).map((enabled, index) =>
+        enabled ? ((index - root + 12) % 12) : -1
+      ).filter(index => index >= 0);
     }
     return [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
   }
@@ -60,93 +67,160 @@ class LatticePitchCorrector extends AudioWorkletProcessor {
     const root = Math.max(0, Math.min(11, Number(this.settings.root) || 0));
     let nearest = Math.round(midi);
     let distance = Infinity;
-    for (let candidate = Math.floor(midi) - 12; candidate <= Math.ceil(midi) + 12; candidate++) {
-      const noteClass = ((candidate - root) % 12 + 12) % 12;
+    const low = Math.floor(midi) - 12;
+    const high = Math.ceil(midi) + 12;
+    for (let candidate = low; candidate <= high; candidate += 1) {
+      const noteClass = this.mod(candidate - root, 12);
       if (!intervals.includes(noteClass)) continue;
-      const d = Math.abs(candidate - midi);
-      if (d < distance) { distance = d; nearest = candidate; }
+      const delta = Math.abs(candidate - midi);
+      if (delta < distance) {
+        distance = delta;
+        nearest = candidate;
+      }
     }
     return nearest;
   }
+  computeTargetRatio() {
+    if (this.filteredMidi === null || this.targetMidi === null) return 1;
+    const amount = Math.max(0, Math.min(100, Number(this.settings.amount) || 0)) / 100;
+    return Math.pow(2, ((this.targetMidi - this.filteredMidi) * amount) / 12);
+  }
   detectPitch() {
-    const n = 2048;
-    let sumSquares = 0;
-    const start = (this.writeIndex - n + this.buffer.length) % this.buffer.length;
+    const n = this.frame.length;
+    const maxLag = Math.min(900, Math.floor(sampleRate / 60));
+    const minLag = Math.max(24, Math.floor(sampleRate / 1100));
+    const frameStart = this.absoluteSample - n + 1;
+    let mean = 0;
     for (let i = 0; i < n; i += 1) {
-      const sample = this.buffer[(start + i) % this.buffer.length];
-      sumSquares += sample * sample;
+      const value = this.readInput(frameStart + i);
+      this.frame[i] = value;
+      mean += value;
+    }
+    mean /= n;
+    let sumSquares = 0;
+    for (let i = 0; i < n; i += 1) {
+      const centered = this.frame[i] - mean;
+      this.frame[i] = centered;
+      sumSquares += centered * centered;
     }
     const rms = Math.sqrt(sumSquares / n);
-    if (rms < 0.008) { this.confidence = 0; this.detectedMidi = null; this.targetMidi = null; this.targetRatio = 1; return; }
-    const minLag = Math.max(24, Math.floor(sampleRate / 1000));
-    const maxLag = Math.min(850, Math.floor(sampleRate / 60));
-    const frameLength = n - maxLag;
-    let globalLag = -1;
-    let globalCorrelation = 0;
-    for (let lag = minLag; lag <= maxLag; lag++) {
-      let dot = 0, energyA = 0, energyB = 0;
-      for (let i = 0; i < frameLength; i += 2) {
-        const a = this.buffer[(start + i) % this.buffer.length];
-        const b = this.buffer[(start + i + lag) % this.buffer.length];
-        dot += a * b;
-        energyA += a * a;
-        energyB += b * b;
-      }
-      const correlation = dot / (Math.sqrt(energyA * energyB) + 1e-12);
-      this.correlations[lag] = correlation;
-      if (correlation > globalCorrelation) { globalCorrelation = correlation; globalLag = lag; }
+    if (rms < 0.006) {
+      this.confidence = 0;
+      this.detectedMidi = null;
+      this.filteredMidi = null;
+      this.targetMidi = null;
+      this.inputHz = 0;
+      this.inputPeriod = 0;
+      this.targetRatio = 1;
+      this.candidateMidi = null;
+      this.candidateCount = 0;
+      return;
     }
-    const correlations = this.correlations;
-    // Choose the first strong local maximum: a later multiple of the period
-    // can correlate more strongly and otherwise be mistaken for a subharmonic.
-    let bestLag = -1;
-    let bestCorrelation = 0;
-    for (let lag = minLag + 1; lag < maxLag; lag++) {
-      const correlation = correlations[lag];
-      if (correlation >= correlations[lag - 1] && correlation > correlations[lag + 1] && correlation > 0.62) {
-        bestLag = lag;
-        bestCorrelation = correlation;
+    const frameLength = n - maxLag;
+    let cumulative = 0;
+    this.cmnd.fill(1);
+    for (let tau = 1; tau <= maxLag; tau += 1) {
+      let difference = 0;
+      for (let i = 0; i < frameLength; i += 2) {
+        const delta = this.frame[i] - this.frame[i + tau];
+        difference += delta * delta;
+      }
+      this.diff[tau] = difference;
+      cumulative += difference;
+      this.cmnd[tau] = cumulative > 1e-12
+        ? (difference * tau) / cumulative
+        : 1;
+    }
+    let bestTau = -1;
+    const threshold = 0.16;
+    for (let tau = minLag; tau < maxLag - 1; tau += 1) {
+      if (this.cmnd[tau] < threshold) {
+        while (tau + 1 < maxLag && this.cmnd[tau + 1] < this.cmnd[tau]) tau += 1;
+        bestTau = tau;
         break;
       }
     }
-    if (bestLag < 0) {
-      bestLag = globalLag;
-      bestCorrelation = globalCorrelation;
-    }
-    this.confidence = bestCorrelation;
-    if (bestLag < 0 || bestCorrelation < 0.62) { this.detectedMidi = null; this.targetMidi = null; this.targetRatio = 1; return; }
-    // Parabolic interpolation around the selected autocorrelation peak.
-    const previousCorrelation = correlations[Math.max(minLag, bestLag - 1)];
-    const nextCorrelation = correlations[Math.min(maxLag, bestLag + 1)];
-    const denominator = previousCorrelation - 2 * bestCorrelation + nextCorrelation;
-    const offset = Math.abs(denominator) < 1e-9 ? 0 : 0.5 * (previousCorrelation - nextCorrelation) / denominator;
-    const period = Math.max(minLag, bestLag + Math.max(-0.5, Math.min(0.5, offset)));
-    const frequency = sampleRate / period;
-    if (!Number.isFinite(frequency) || frequency < 60 || frequency > 1100) { this.detectedMidi = null; this.targetMidi = null; this.targetRatio = 1; return; }
-    const midi = 69 + 12 * Math.log2(frequency / (Number(this.settings.referenceHz) || 440));
-    const target = this.findTarget(midi);
-    this.inputHz = frequency;
-    this.detectedMidi = midi;
-    let acceptedTarget = target;
-    if (this.settings.stabilizer) {
-      const currentTarget = this.targetMidi;
-      if (currentTarget !== null && target !== currentTarget && this.candidateMidi !== target) {
-        this.candidateMidi = target;
-        this.candidateCount = 1;
-        acceptedTarget = currentTarget;
-      } else if (currentTarget !== null && target !== currentTarget && this.candidateMidi === target) {
-        this.candidateCount += 1;
-        const required = 2 + Math.round((Number(this.settings.sustain) || 0) / 35);
-        if (this.candidateCount < required) acceptedTarget = currentTarget;
-        else { acceptedTarget = target; this.candidateCount = 0; this.candidateMidi = null; }
-      } else {
-        this.candidateCount = 0;
-        this.candidateMidi = null;
+    if (bestTau < 0) {
+      let bestValue = 0.25;
+      for (let tau = minLag; tau <= maxLag; tau += 1) {
+        if (this.cmnd[tau] < bestValue) {
+          bestValue = this.cmnd[tau];
+          bestTau = tau;
+        }
       }
     }
-    this.targetMidi = acceptedTarget;
-    const amount = Math.max(0, Math.min(100, Number(this.settings.amount) || 0)) / 100;
-    this.targetRatio = Math.pow(2, ((acceptedTarget - midi) * amount) / 12);
+    if (bestTau < 0) {
+      this.confidence = 0;
+      this.detectedMidi = null;
+      this.filteredMidi = null;
+      this.targetMidi = null;
+      this.inputHz = 0;
+      this.inputPeriod = 0;
+      this.targetRatio = 1;
+      return;
+    }
+    const left = this.cmnd[Math.max(1, bestTau - 1)];
+    const center = this.cmnd[bestTau];
+    const right = this.cmnd[Math.min(maxLag, bestTau + 1)];
+    const denominator = left - 2 * center + right;
+    const offset = Math.abs(denominator) < 1e-9
+      ? 0 : 0.5 * (left - right) / denominator;
+    const period = Math.max(minLag, bestTau + Math.max(-0.5, Math.min(0.5, offset)));
+    const frequency = sampleRate / period;
+    const confidence = 1 - center;
+    if (!Number.isFinite(frequency) || frequency < 60 || frequency > 1100 || confidence < 0.72) {
+      this.confidence = confidence;
+      this.detectedMidi = null;
+      this.targetMidi = null;
+      this.inputHz = 0;
+      this.inputPeriod = 0;
+      this.targetRatio = 1;
+      return;
+    }
+    const midi = 69 + 12 * Math.log2(frequency / (Number(this.settings.referenceHz) || 440));
+    this.confidence = confidence;
+    this.inputHz = frequency;
+    this.inputPeriod = period;
+    this.detectedMidi = midi;
+    this.filteredMidi = this.filteredMidi === null
+      ? midi : this.filteredMidi + (midi - this.filteredMidi) * 0.45;
+    const candidate = this.findTarget(this.filteredMidi);
+    let accepted = this.targetMidi;
+    if (accepted === null || !this.settings.stabilizer || candidate === accepted) {
+      accepted = candidate;
+      this.candidateMidi = null;
+      this.candidateCount = 0;
+    } else {
+      if (this.candidateMidi !== candidate) {
+        this.candidateMidi = candidate;
+        this.candidateCount = 1;
+      } else {
+        this.candidateCount += 1;
+      }
+      const sustain = Math.max(0, Math.min(100, Number(this.settings.sustain) || 0));
+      const required = 2 + Math.round(sustain / 40);
+      if (this.candidateCount >= required) {
+        accepted = candidate;
+        this.candidateMidi = null;
+        this.candidateCount = 0;
+      }
+    }
+    this.targetMidi = accepted;
+    this.targetRatio = this.computeTargetRatio();
+  }
+  scheduleGrain() {
+    if (this.lastPitchMark < 0 || this.inputPeriod <= 0) return;
+    const grainLength = Math.max(96, Math.min(4096, Math.round(this.inputPeriod * 2)));
+    const sourceEnd = this.lastPitchMark;
+    const sourceStart = sourceEnd - grainLength + 1;
+    const outputStart = this.absoluteSample + 2048;
+    for (let i = 0; i < grainLength; i += 1) {
+      const window = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / Math.max(1, grainLength - 1));
+      const source = this.readInput(sourceStart + i);
+      const outputIndex = this.mod(outputStart + i);
+      this.olaBuffer[outputIndex] += source * window;
+      this.weightBuffer[outputIndex] += window;
+    }
   }
   process(inputs, outputs) {
     const input = inputs[0];
@@ -155,48 +229,72 @@ class LatticePitchCorrector extends AudioWorkletProcessor {
     const source = input && input[0] ? input[0] : null;
     const left = output[0];
     const right = output[1] || output[0];
-    if (!source) { left.fill(0); if (right !== left) right.fill(0); return true; }
-    const normalBase = Math.round(sampleRate * 0.012);
-    const normalRange = Math.round(sampleRate * 0.060);
-    const lowBase = Math.round(sampleRate * 0.006);
-    const lowRange = Math.round(sampleRate * 0.024);
-    const baseDelay = this.settings.lowLatency ? lowBase : normalBase;
-    const delayRange = this.settings.lowLatency ? lowRange : normalRange;
-    const width = Math.max(0, Math.min(100, Number(this.settings.doublerWidth) || 0)) / 100;
+    if (!source) {
+      left.fill(0);
+      if (right !== left) right.fill(0);
+      return true;
+    }
     const speed = Math.max(-100, Math.min(100, Number(this.settings.speed) || 0));
-    const tauMs = speed < 0 ? 3 + ((speed + 100) / 100) * 37 : 40 + (speed / 100) * 140;
+    const tauMs = speed < 0
+      ? 4 + ((speed + 100) / 100) * 16
+      : 20 + (speed / 100) * 130;
     const smoothing = 1 - Math.exp(-1 / (sampleRate * (tauMs / 1000)));
-    for (let i = 0; i < source.length; i++) {
+    const width = Math.max(0, Math.min(100, Number(this.settings.doublerWidth) || 0)) / 100;
+    const hop = 512;
+    for (let i = 0; i < source.length; i += 1) {
       const x = source[i] || 0;
-      this.buffer[this.writeIndex] = x;
-      this.writeIndex = (this.writeIndex + 1) % this.buffer.length;
-      this.outputBuffer[this.outputIndex] = 0;
-      this.outputIndex = (this.outputIndex + 1) % this.outputBuffer.length;
-      this.detectCounter += 1;
-      if (this.detectCounter >= 1024) { this.detectCounter = 0; this.detectPitch(); }
+      const absolute = this.absoluteSample;
+      this.inputBuffer[this.mod(absolute)] = x;
+      if (this.lastPitchMark < 0 && absolute > 2048) this.lastPitchMark = absolute;
+      if (this.previousSample > 0 && x <= 0 && this.inputPeriod > 0) {
+        const distance = absolute - this.lastPitchMark;
+        if (distance > this.inputPeriod * 0.55 && distance < this.inputPeriod * 1.55) {
+          this.lastPitchMark = absolute;
+        }
+      }
+      this.previousSample = x;
+      if ((absolute & (hop - 1)) === 0 && absolute >= this.frame.length) {
+        this.detectPitch();
+      }
       this.ratio += (this.targetRatio - this.ratio) * smoothing;
-      const phaseStep = (1 - this.ratio) / Math.max(1, delayRange);
-      this.phase = this.wrap(this.phase + phaseStep);
-      const phaseB = this.wrap(this.phase + 0.5);
-      const delayA = baseDelay + this.phase * delayRange;
-      const delayB = baseDelay + phaseB * delayRange;
-      const weightA = 0.5 - 0.5 * Math.cos(2 * Math.PI * this.phase);
-      const weightB = 1 - weightA;
-      const shifted = this.settings.bypass ? x : this.readDelay(delayA) * weightA + this.readDelay(delayB) * weightB;
-      const y = shifted;
+      if (this.inputPeriod > 0 && this.targetMidi !== null) {
+        const outputPeriod = Math.max(20, this.inputPeriod / Math.max(0.5, Math.min(2, this.ratio)));
+        this.outputPhase += 1 / outputPeriod;
+        if (this.outputPhase >= 1) {
+          this.outputPhase -= Math.floor(this.outputPhase);
+          this.scheduleGrain();
+        }
+      }
+      const ringIndex = this.mod(absolute);
+      const accumulatedWeight = this.weightBuffer[ringIndex];
+      const wet = accumulatedWeight > 1e-5
+        ? this.olaBuffer[ringIndex] / accumulatedWeight
+        : 0;
+      this.olaBuffer[ringIndex] = 0;
+      this.weightBuffer[ringIndex] = 0;
+      const dry = absolute >= 2048 ? this.readInput(absolute - 2048) : 0;
+      const correcting = this.targetMidi !== null && !this.settings.bypass
+        && Math.abs(this.ratio - 1) > 0.001;
+      const y = correcting ? wet : dry;
+      const outputWrite = this.mod(absolute);
+      this.outputBuffer[outputWrite] = y;
       const shortDelay = Math.round(sampleRate * (0.004 + width * 0.012));
-      const widthSample = this.readOutputDelay(shortDelay);
-      const stereo = y * (1 - width * 0.22) + widthSample * width * 0.22;
-      this.outputBuffer[(this.outputIndex - 1 + this.outputBuffer.length) % this.outputBuffer.length] = y;
+      const side = this.outputBuffer[this.mod(absolute - shortDelay)];
+      const stereo = y * (1 - width * 0.22) + side * width * 0.22;
       left[i] = y;
       if (right !== left) right[i] = stereo;
+      this.absoluteSample += 1;
     }
     this.messageCounter += source.length;
     if (this.messageCounter >= 2048) {
       this.messageCounter = 0;
       const midi = this.detectedMidi;
       const outputMidi = midi === null ? null : midi + 12 * Math.log2(Math.max(0.0001, this.settings.bypass ? 1 : this.ratio));
-      this.port.postMessage({ type: 'telemetry', inputHz: this.inputHz, detectedMidi: midi, targetMidi: this.targetMidi, outputMidi, confidence: this.confidence });
+      this.port.postMessage({
+        type: 'telemetry', inputHz: this.inputHz,
+        detectedMidi: midi, targetMidi: this.targetMidi,
+        outputMidi, confidence: this.confidence
+      });
     }
     return true;
   }
