@@ -765,7 +765,7 @@ button:focus-visible, input:focus-visible { outline: 1px solid #e4ec8b; outline-
         if(!engine.context.audioWorklet || typeof AudioWorkletNode==='undefined') throw new Error('AudioWorklet is unavailable in this browser context. Use current Chrome or Edge on localhost/HTTPS.');
         this.stream=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
         try {
-          this.url=new URL('./lattice-pitch-worklet.js',window.location.href).href;
+          this.url=new URL('./lattice-pitch-worklet.js?v=2',window.location.href).href;
           const moduleResponse=await fetch(this.url,{cache:'no-store'});
           if(!moduleResponse.ok) throw new Error('Could not load lattice-pitch-worklet.js ('+moduleResponse.status+'). Keep this JavaScript file beside Lattice_Tune_Fix.html.');
           await engine.context.audioWorklet.addModule(this.url);
